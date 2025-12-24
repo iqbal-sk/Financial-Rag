@@ -1,7 +1,7 @@
 # Financial RAG - Development Makefile
 # Simplifies common development tasks
 
-.PHONY: help install setup seed sync status validate clean
+.PHONY: help install setup seed sync status validate resume clean
 
 # Default target
 help:
@@ -37,12 +37,12 @@ seed:
 # Download SEC filings
 sync:
 	@echo "Downloading SEC filings..."
-	python src/ingestion/edgar_downloader.py
+	PYTHONPATH=$(PWD)/src python src/ingestion/edgar_downloader.py
 
 # Show sync status
 status:
 	@echo "Checking sync status..."
-	python src/ingestion/sync_manager.py --status
+	@find data/raw_html -name '*.txt' | wc -l | awk '{print "Downloaded files: " $$1}'
 
 # Validate HTML ingestion
 validate:
@@ -51,8 +51,8 @@ validate:
 
 # Resume failed downloads
 resume:
-	@echo "Resuming failed downloads..."
-	python src/ingestion/sync_manager.py --resume
+	@echo "Re-running sync (year-based downloads are idempotent)..."
+	PYTHONPATH=$(PWD)/src python src/ingestion/edgar_downloader.py
 
 # Clean downloaded data (use with caution)
 clean:
