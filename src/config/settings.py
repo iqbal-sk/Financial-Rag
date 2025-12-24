@@ -51,6 +51,7 @@ class SECSettings:
     """SEC EDGAR API and download settings."""
     user_agent: str
     rate_limit: float = 9.0  # Requests per second (stay below 10)
+    filings_per_company: int = 3  # Number of recent filings to download per company
     api_rate_limit_delay: float = 0.1  # 100ms between API requests
     download_timeout: int = 60
     api_timeout: int = 30
@@ -66,7 +67,8 @@ class SECSettings:
         
         return cls(
             user_agent=user_agent,
-            rate_limit=float(os.getenv("SEC_RATE_LIMIT", "9.0"))
+            rate_limit=float(os.getenv("SEC_RATE_LIMIT", "9.0")),
+            filings_per_company=int(os.getenv("SEC_FILINGS_PER_COMPANY", "3"))
         )
 
 
