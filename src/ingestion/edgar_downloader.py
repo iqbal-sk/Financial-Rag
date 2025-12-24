@@ -1,11 +1,11 @@
 """
-SEC EDGAR downloader with production-grade rate limiting and state management.
+SEC EDGAR downloader with year-based filing downloads.
 
 This module implements:
 1. SEC-compliant rate limiting (<=10 requests/second)
-2. Idempotent sync operations with state tracking
-3. Robust error handling with exponential backoff
-4. HTML preservation (not PDF conversion)
+2. Year-based download strategy to get multiple filings per company
+3. Robust error handling and duplicate detection
+4. HTML preservation with proper file management
 5. Comprehensive logging and metrics
 """
 
@@ -27,15 +27,8 @@ from database.models import Company, Filing, SyncJob, SyncJobStatus, IngestionSt
 from config import get_settings
 
 
-# Configure structured logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+# Use unified logging from settings
 logger = logging.getLogger(__name__)
-
-
-# DownloadConfig moved to unified config system (config.settings)
 
 
 class SECRateLimiter:
@@ -88,74 +81,50 @@ class SECEdgarDownloader:
                 sha256_hash.update(chunk)
         return sha256_hash.hexdigest()
     
-    def download_filing(self, cik: str, accession_number: str, filing_type: str = "10-K") -> Optional[Dict[str, Any]]:
+    def download_filing_by_year(self, cik: str, year: int, filing_type: str = "10-K") -> Optional[Dict[str, Any]]:
         """
-        Download a specific filing with state management.
+        Download the most recent filing for a specific year using date range filtering.
         
+        Args:
+            cik: Company CIK
+            year: Year to download filing from (e.g., 2023)
+            filing_type: Type of filing (default: 10-K)
+            
         Returns:
-            Dict with download metadata or None if failed
+            Dict with download metadata or None if failed/skipped
         """
         session = get_session()
-        existing = None
         
         try:
-            # Check if already downloaded
-            existing = session.query(Filing).filter_by(accession_number=accession_number).first()
-            if existing and existing.ingestion_status == IngestionStatus.DOWNLOADED:
-                logger.info("Filing %s already downloaded, skipping", accession_number)
-                return None
+            # Set up year-specific date range
+            after_date = f"{year}-01-01"
+            before_date = f"{year}-12-31"
+            
+            logger.info(f"Downloading {filing_type} for CIK {cik}, year {year} (range: {after_date} to {before_date})")
             
             self.rate_limiter.wait_if_needed()
             
-            # Update status to downloading
-            if existing:
-                existing.ingestion_status = IngestionStatus.DOWNLOADING
-                existing.download_started_at = datetime.utcnow()
-                existing.retry_count += 1
-            else:
-                # Create new filing record
-                filing = Filing(
-                    cik=cik,
-                    accession_number=accession_number,
-                    filing_type="10-K",
-                    fiscal_year=2023,  # Will be updated after parsing
-                    period_end_date=date.today(),  # Placeholder
-                    filing_date=date.today(),  # Placeholder
-                    raw_html_path="",  # Temporary placeholder, will be updated after download
-                    source_url=f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession_number.replace('-', '')}/{accession_number}-index.htm",
-                    ingestion_status=IngestionStatus.DOWNLOADING,
-                    download_started_at=datetime.utcnow()
-                )
-                session.add(filing)
-                existing = filing
-            
-            session.commit()
-            
-            logger.info("Downloading %s for CIK %s, accession %s", filing_type, cik, accession_number)
-            
-            # Download using sec-edgar-downloader
+            # Download using sec-edgar-downloader with year-specific range
             download_start = time.time()
             
-            # The downloader creates a directory structure: 
-            # raw_html/{cik}/10-k/{accession_number}/{accession_number}.txt
-            # Note: get() method parameters: filing_type, cik, limit, after, before
+            # The downloader will get the most recent filing in this year
             self.downloader.get(filing_type, cik, limit=1, 
-                              after="2023-01-01", before="2024-12-31")
+                              after=after_date, before=before_date)
             
             download_time = time.time() - download_start
             
-            # Find the downloaded file - sec-edgar-downloader uses different structure
-            # Structure: sec-edgar-filings/{cik}/{filing_type}/{accession_number}/full-submission.txt
+            # Find the downloaded file 
             sec_filings_path = self.raw_html_path / "sec-edgar-filings" / cik / filing_type
             
-            # Find the most recent download (since we can't control exact accession number)
             if not sec_filings_path.exists():
-                raise FileNotFoundError(f"No downloads found in {sec_filings_path}")
+                logger.warning(f"No downloads found for CIK {cik} year {year} in {sec_filings_path}")
+                return None
             
             # Get the most recently created accession directory
             accession_dirs = [d for d in sec_filings_path.iterdir() if d.is_dir()]
             if not accession_dirs:
-                raise FileNotFoundError(f"No accession directories found in {sec_filings_path}")
+                logger.warning(f"No accession directories found for CIK {cik} year {year}")
+                return None
             
             # Sort by creation time, get most recent
             latest_dir = max(accession_dirs, key=lambda x: x.stat().st_ctime)
@@ -163,32 +132,63 @@ class SECEdgarDownloader:
             # Look for the filing file
             possible_files = list(latest_dir.glob("*.txt"))
             if not possible_files:
-                raise FileNotFoundError(f"No .txt file found in {latest_dir}")
+                logger.warning(f"No .txt file found in {latest_dir}")
+                return None
             
             downloaded_file = possible_files[0]
             actual_accession = latest_dir.name
+            
+            # Check if this filing already exists in database
+            existing = session.query(Filing).filter_by(accession_number=actual_accession).first()
+            if existing and existing.ingestion_status == IngestionStatus.DOWNLOADED:
+                logger.info(f"Filing {actual_accession} already exists in database, skipping")
+                # Clean up the downloaded file since we already have it
+                try:
+                    downloaded_file.unlink()
+                    import shutil
+                    shutil.rmtree(latest_dir, ignore_errors=True)
+                except:
+                    pass
+                return None
             
             # Calculate file hash and size
             file_hash = self.calculate_file_hash(downloaded_file)
             file_size = downloaded_file.stat().st_size
             
-            # Update filing record with actual downloaded file info
-            existing.accession_number = actual_accession  # Update with actual accession
-            existing.raw_html_path = str(downloaded_file.relative_to(self.config.data_root))
-            existing.content_hash = file_hash
-            existing.file_size_bytes = file_size
-            existing.ingestion_status = IngestionStatus.DOWNLOADED
-            existing.download_completed_at = datetime.utcnow()
+            # Create or update filing record
+            if existing:
+                filing = existing
+                filing.ingestion_status = IngestionStatus.DOWNLOADED
+                filing.download_completed_at = datetime.utcnow()
+                filing.retry_count += 1
+            else:
+                # Extract year from the filing (this is approximate but better than hardcoding)
+                filing = Filing(
+                    cik=cik,
+                    accession_number=actual_accession,
+                    filing_type=filing_type,
+                    fiscal_year=year,  # Use the requested year
+                    period_end_date=date(year, 12, 31),  # Approximate
+                    filing_date=date.today(),  # Will be updated when we parse
+                    raw_html_path=str(downloaded_file.relative_to(self.config.data_root)),
+                    source_url=f"https://www.sec.gov/Archives/edgar/data/{cik}/{actual_accession.replace('-', '')}/{actual_accession}-index.htm",
+                    ingestion_status=IngestionStatus.DOWNLOADED,
+                    download_started_at=datetime.utcnow(),
+                    download_completed_at=datetime.utcnow()
+                )
+                session.add(filing)
             
-            logger.info("Downloaded: %s (actual) vs %s (requested)", actual_accession, accession_number)
+            filing.raw_html_path = str(downloaded_file.relative_to(self.config.data_root))
+            filing.content_hash = file_hash
+            filing.file_size_bytes = file_size
             
             session.commit()
             
-            logger.info("Downloaded %s (%d bytes) in %.2fs", accession_number, file_size, download_time)
+            logger.info(f"Successfully downloaded {actual_accession} for year {year} ({file_size} bytes) in {download_time:.2f}s")
             
             return {
                 "accession_number": actual_accession,
-                "requested_accession": accession_number,
+                "year": year,
                 "file_path": downloaded_file,
                 "file_size": file_size,
                 "content_hash": file_hash,
@@ -196,20 +196,13 @@ class SECEdgarDownloader:
             }
             
         except Exception as e:
-            logger.error("Failed to download %s: %s", accession_number, str(e))
-            
-            # Update error status
-            if existing:
-                existing.ingestion_status = IngestionStatus.FAILED
-                existing.error_log = {"error": str(e), "timestamp": datetime.utcnow().isoformat()}
-                session.commit()
-            
+            logger.error(f"Failed to download filing for CIK {cik} year {year}: {str(e)}")
             return None
             
         finally:
             session.close()
-    
-    def sync_company_filings(self, ticker: str, years: List[int] = [2023, 2022]) -> Dict[str, Any]:
+
+    def sync_company_filings(self, ticker: str, years: List[int] = [2022, 2023, 2024]) -> Dict[str, Any]:
         """
         Sync 10-K filings for a company across multiple years.
         
@@ -253,58 +246,28 @@ class SECEdgarDownloader:
                 "errors": []
             }
             
-            # Use SEC API to get real filing data
-            from ingestion.sec_api_client import create_api_client
+            # Use year-based download approach (no SEC API needed)
+            sync_job.total_filings = len(years)
+            session.commit()
             
-            try:
-                api_client = create_api_client()  # Use unified settings
-                
-                # Get latest 10-K filing
-                latest_filing = api_client.get_latest_10k(company.cik)
-                
-                if not latest_filing:
-                    logger.warning("No 10-K filings found for %s", ticker)
-                    sync_job.status = SyncJobStatus.COMPLETED
-                    sync_job.completed_at = datetime.utcnow()
-                    session.commit()
-                    return {"company": ticker, "cik": company.cik, "attempted": 0, "downloaded": 0, "skipped": 0, "failed": 0, "errors": ["No filings found"]}
-                
-                # Use the filing data directly
-                accessions = [latest_filing.accession_number]
-                sync_job.total_filings = 1
-                session.commit()
-                
-                logger.info("Found filing for %s: %s (fiscal year %d)", 
-                           ticker, latest_filing.accession_number, latest_filing.report_date.year)
-                
-            except Exception as e:
-                logger.error("Failed to fetch filing metadata for %s: %s", ticker, str(e))
-                sync_job.status = SyncJobStatus.FAILED
-                sync_job.error_summary = {"error": str(e)}
-                sync_job.completed_at = datetime.utcnow()
-                session.commit()
-                return {"company": ticker, "cik": company.cik, "attempted": 0, "downloaded": 0, "skipped": 0, "failed": 1, "errors": [str(e)]}
-            finally:
-                if 'api_client' in locals():
-                    api_client.close()
+            logger.info(f"Downloading 10-K filings for {ticker} for years: {years}")
             
-            for accession in accessions:
+            for year in years:
                 stats["attempted"] += 1
+                logger.info(f"Processing year {year} for {ticker}")
                 
-                result = self.download_filing(company.cik, accession, "10-K")
+                result = self.download_filing_by_year(company.cik, year, "10-K")
                 
                 if result:
                     stats["downloaded"] += 1
                     sync_job.completed_filings += 1
+                    logger.info(f"Successfully downloaded {result['accession_number']} for {ticker} year {year}")
                 else:
-                    # Check if it was skipped or failed
-                    filing = session.query(Filing).filter_by(accession_number=accession).first()
-                    if filing and filing.ingestion_status == IngestionStatus.DOWNLOADED:
-                        stats["skipped"] += 1
-                        sync_job.completed_filings += 1
-                    else:
-                        stats["failed"] += 1
-                        sync_job.failed_filings += 1
+                    # Could be skipped (already exists) or failed
+                    # The download_filing_by_year method handles skipping internally
+                    stats["failed"] += 1
+                    sync_job.failed_filings += 1
+                    logger.warning(f"Failed to download filing for {ticker} year {year}")
                 
                 session.commit()
             

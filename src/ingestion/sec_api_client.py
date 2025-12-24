@@ -212,6 +212,27 @@ class SecApiClient:
             logger.error("Failed to get latest 10-K for CIK %s: %s", cik, str(e))
             return None
     
+    def get_recent_10k_filings(self, cik: str, limit: int = 3) -> List[FilingMetadata]:
+        """
+        Get the most recent 10-K filings for a company.
+        
+        Args:
+            cik: Company CIK
+            limit: Number of recent 10-K filings to retrieve
+            
+        Returns:
+            List of FilingMetadata for recent 10-Ks (sorted by filing date, newest first)
+        """
+        try:
+            filings = self.get_recent_filings(cik, FilingType.TEN_K, limit=limit)
+            # Sort by filing date (newest first) to ensure consistent ordering
+            filings.sort(key=lambda f: f.filing_date, reverse=True)
+            logger.info("Retrieved %d recent 10-K filings for CIK %s", len(filings), cik)
+            return filings
+        except Exception as e:
+            logger.error("Failed to get recent 10-K filings for CIK %s: %s", cik, str(e))
+            return []
+    
     def get_company_facts(self, cik: str) -> Dict[str, Any]:
         """
         Get company facts (standardized financial data).
